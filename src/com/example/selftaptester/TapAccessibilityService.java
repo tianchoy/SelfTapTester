@@ -40,8 +40,14 @@ public class TapAccessibilityService extends AccessibilityService {
     private static final long MAX_DURATION_MS = 600000L;
     private static final long MAX_DELAY_MS = 600000L;
     private static final int MAX_CLICK_COUNT = 2000;
-    private static final long STROKE_DURATION_MS = 40L;
+    private static final long STROKE_DURATION_MS = 80L;
     private static final int MAX_OVERLAY_CHARS = 5000;
+
+    private static volatile boolean connected;
+
+    public static boolean isConnected() {
+        return connected;
+    }
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private ScheduledExecutorService scheduler;
@@ -54,6 +60,7 @@ public class TapAccessibilityService extends AccessibilityService {
         @Override
         public void onReceive(Context context, Intent intent) {
             String action = intent == null ? null : intent.getAction();
+            log("收到广播命令：" + (action == null ? "(null)" : action));
             if (ACTION_START.equals(action)) {
                 startFromIntent(intent);
             } else if (ACTION_STOP.equals(action)) {
@@ -80,11 +87,13 @@ public class TapAccessibilityService extends AccessibilityService {
             registerReceiver(commandReceiver, filter);
         }
         receiverRegistered = true;
+        TestLogBus.log("无障碍服务 onCreate：命令接收器已注册");
     }
 
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
+        connected = true;
         int[] screen = getScreenSize();
         log("无障碍服务已连接，当前屏幕=" + screen[0] + "×" + screen[1]);
         ensureOverlay();
@@ -97,11 +106,13 @@ public class TapAccessibilityService extends AccessibilityService {
 
     @Override
     public void onInterrupt() {
+        connected = false;
         log("无障碍服务被中断");
     }
 
     @Override
     public void onDestroy() {
+        connected = false;
         stopSchedule("服务销毁，任务已停止");
         removeOverlay();
         if (receiverRegistered) {
@@ -149,9 +160,6 @@ public class TapAccessibilityService extends AccessibilityService {
         final int generation = ++scheduleGeneration;
         final int finalX = x;
         final int finalY = y;
-        final long finalInterval = interval;
-        final long finalDuration = duration;
-        final long finalDelay = delay;
 
         ScheduledExecutorService current = Executors.newSingleThreadScheduledExecutor();
         scheduler = current;
@@ -210,15 +218,15 @@ public class TapAccessibilityService extends AccessibilityService {
 
         int[] screen = getScreenSize();
         if (x < 0 || y < 0 || x >= screen[0] || y >= screen[1]) {
-            log("跳过点击：坐标超出当前屏幕 " + screen[0] + "×" + screen[1]);
+            log("第" + clickNumber + "次点击跳过：坐标超出当前屏幕 " + screen[0] + "×" + screen[1]);
             return;
         }
 
-        int endX = Math.min(x + 1, screen[0] - 1);
-        int endY = Math.min(y + 1, screen[1] - 1);
+        log("第" + clickNumber + "次点击开始 @ (" + x + "," + y + ")");
+
         Path path = new Path();
         path.moveTo(x, y);
-        path.lineTo(endX, endY);
+        path.lineTo(x, y);
         GestureDescription.StrokeDescription stroke = new GestureDescription.StrokeDescription(
                 path, 0L, STROKE_DURATION_MS);
         GestureDescription gesture = new GestureDescription.Builder()
@@ -228,17 +236,17 @@ public class TapAccessibilityService extends AccessibilityService {
         boolean dispatched = dispatchGesture(gesture, new GestureResultCallback() {
             @Override
             public void onCompleted(GestureDescription gestureDescription) {
-                log("第" + clickNumber + "次模拟抬起完成");
+                log("第" + clickNumber + "次点击完成 @ (" + x + "," + y + ")");
             }
 
             @Override
             public void onCancelled(GestureDescription gestureDescription) {
-                log("第" + clickNumber + "次模拟抬起取消");
+                log("第" + clickNumber + "次点击取消 @ (" + x + "," + y + ")");
             }
         }, mainHandler);
 
         if (!dispatched) {
-            log("第" + clickNumber + "次派发失败");
+            log("第" + clickNumber + "次点击派发失败 @ (" + x + "," + y + ")");
         }
     }
 

@@ -17,7 +17,7 @@ public final class TestLogBus {
     }
 
     private static final String TAG = "SelfTapTester";
-    private static final int MAX_LINES = 200;
+    private static final int MAX_LINES = 5000;
     private static final SimpleDateFormat TIME_FORMAT =
             new SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault());
     private static final List<String> logs =

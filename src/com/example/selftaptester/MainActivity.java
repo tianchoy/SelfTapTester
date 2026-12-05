@@ -4,13 +4,17 @@ import android.app.Activity;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.graphics.Color;
+import android.graphics.PixelFormat;
+import android.graphics.Rect;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.text.TextUtils;
+import android.text.method.ScrollingMovementMethod;
 import android.util.DisplayMetrics;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
@@ -35,6 +39,10 @@ public class MainActivity extends Activity implements TestLogBus.Listener {
     private TextView statusView;
     private TextView screenSizeView;
     private TextView logView;
+
+    private WindowManager pickWindowManager;
+    private View pickEntryView;
+    private RectPickerOverlayView rectPickerView;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -75,6 +83,28 @@ public class MainActivity extends Activity implements TestLogBus.Listener {
         root.addView(screenSizeView, matchWrap());
 
         pointField = addField(root, "点击坐标 x,y", "例如：540,1200", "540,1200");
+
+        Button pickPointButton = new Button(this);
+        pickPointButton.setText("显示蓝色选区入口（切到目标页后点击）");
+        pickPointButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showPickEntry();
+            }
+        });
+        root.addView(pickPointButton, matchWrap());
+
+        Button hidePickButton = new Button(this);
+        hidePickButton.setText("关闭选区入口");
+        hidePickButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                hidePickControls();
+                Toast.makeText(MainActivity.this, "已关闭选区入口", Toast.LENGTH_SHORT).show();
+            }
+        });
+        root.addView(hidePickButton, matchWrap());
+
         intervalField = addField(root, "点击间隔 X ms", "50-600000", "200");
         durationField = addField(root, "持续时长 ms", "0-600000，0 表示只点一次", "2000");
         delayField = addField(root, "开始延迟 ms", "0-600000", "3000");
@@ -161,7 +191,15 @@ public class MainActivity extends Activity implements TestLogBus.Listener {
         logView.setTextColor(Color.rgb(240, 240, 240));
         logView.setTextSize(12);
         logView.setPadding(16, 16, 16, 16);
-        logView.setMinHeight(420);
+        logView.setHeight(240);
+        logView.setMovementMethod(new ScrollingMovementMethod());
+        logView.setOnTouchListener(new View.OnTouchListener() {
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                v.getParent().requestDisallowInterceptTouchEvent(true);
+                return false;
+            }
+        });
         root.addView(logView, matchWrap());
     }
 
@@ -170,6 +208,7 @@ public class MainActivity extends Activity implements TestLogBus.Listener {
         super.onResume();
         TestLogBus.register(this);
         logView.setText(TestLogBus.snapshot());
+        scrollLogToBottom();
         updateStatus();
         if (Settings.canDrawOverlays(this)) {
             sendCommand(TapAccessibilityService.ACTION_REFRESH_OVERLAY);
@@ -183,12 +222,19 @@ public class MainActivity extends Activity implements TestLogBus.Listener {
     }
 
     @Override
+    protected void onDestroy() {
+        hidePickControls();
+        super.onDestroy();
+    }
+
+    @Override
     public void onLog(String line) {
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
                 logView.append(line);
                 logView.append("\n");
+                scrollLogToBottom();
             }
         });
     }
@@ -199,6 +245,15 @@ public class MainActivity extends Activity implements TestLogBus.Listener {
             @Override
             public void run() {
                 logView.setText("");
+            }
+        });
+    }
+
+    private void scrollLogToBottom() {
+        logView.post(new Runnable() {
+            @Override
+            public void run() {
+                logView.scrollTo(0, logView.getBottom());
             }
         });
     }
@@ -234,7 +289,14 @@ public class MainActivity extends Activity implements TestLogBus.Listener {
     }
 
     private void updateStatus() {
-        String accessibility = isAccessibilityEnabled() ? "已开启" : "未开启";
+        String accessibility;
+        if (!isAccessibilityEnabled()) {
+            accessibility = "未开启";
+        } else if (TapAccessibilityService.isConnected()) {
+            accessibility = "已开启且已连接";
+        } else {
+            accessibility = "已开启但未连接（请关闭再打开）";
+        }
         String overlay = Settings.canDrawOverlays(this) ? "已开启" : "未开启";
         statusView.setText("无障碍服务：" + accessibility + "\n悬浮窗权限：" + overlay);
 
@@ -252,6 +314,13 @@ public class MainActivity extends Activity implements TestLogBus.Listener {
                 Math.max(metrics.widthPixels, 1),
                 Math.max(metrics.heightPixels, 1)
         };
+    }
+
+    private int clamp(int value, int min, int max) {
+        if (max < min) {
+            return min;
+        }
+        return Math.max(min, Math.min(value, max));
     }
 
     private boolean isAccessibilityEnabled() {
@@ -290,9 +359,197 @@ public class MainActivity extends Activity implements TestLogBus.Listener {
         }
     }
 
+    private void showPickEntry() {
+        if (!Settings.canDrawOverlays(this)) {
+            Toast.makeText(this, "选择区域需要悬浮窗权限", Toast.LENGTH_SHORT).show();
+            openOverlaySettings();
+            return;
+        }
+
+        final WindowManager windowManager =
+                (WindowManager) getApplicationContext().getSystemService(WINDOW_SERVICE);
+        if (windowManager == null) {
+            Toast.makeText(this, "WindowManager 不可用", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        removePickEntry();
+        removeRectPicker();
+
+        final TextView entry = new TextView(this);
+        entry.setText("选区入口\n点击绘制");
+        entry.setBackgroundColor(Color.parseColor("#CC2962FF"));
+        entry.setTextColor(Color.WHITE);
+        entry.setTextSize(14f);
+        entry.setGravity(Gravity.CENTER);
+        entry.setPadding(24, 16, 24, 16);
+
+        int type = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                : WindowManager.LayoutParams.TYPE_PHONE;
+        final WindowManager.LayoutParams params = new WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                type,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT);
+        params.gravity = Gravity.TOP | Gravity.START;
+        int[] screen = getScreenSize();
+        params.x = Math.max(12, screen[0] / 2 - 120);
+        params.y = Math.max(200, screen[1] / 3);
+
+        final float[] startRaw = new float[2];
+        final int[] startParams = new int[2];
+        final boolean[] moved = new boolean[1];
+        entry.setOnTouchListener(new View.OnTouchListener() {
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                if (event.getAction() == MotionEvent.ACTION_DOWN) {
+                    startRaw[0] = event.getRawX();
+                    startRaw[1] = event.getRawY();
+                    startParams[0] = params.x;
+                    startParams[1] = params.y;
+                    moved[0] = false;
+                    return true;
+                }
+                if (event.getAction() == MotionEvent.ACTION_MOVE) {
+                    float dx = event.getRawX() - startRaw[0];
+                    float dy = event.getRawY() - startRaw[1];
+                    if (Math.abs(dx) > 10 || Math.abs(dy) > 10) {
+                        moved[0] = true;
+                    }
+                    int[] size = getScreenSize();
+                    params.x = clamp((int) (startParams[0] + dx), 0, Math.max(0, size[0] - v.getWidth()));
+                    params.y = clamp((int) (startParams[1] + dy), 0, Math.max(0, size[1] - v.getHeight()));
+                    try {
+                        windowManager.updateViewLayout(v, params);
+                    } catch (RuntimeException ignored) {
+                        // 视图可能已被系统移除。
+                    }
+                    return true;
+                }
+                if (event.getAction() == MotionEvent.ACTION_UP) {
+                    if (!moved[0]) {
+                        showRectPicker();
+                    }
+                    return true;
+                }
+                return true;
+            }
+        });
+
+        try {
+            windowManager.addView(entry, params);
+            pickWindowManager = windowManager;
+            pickEntryView = entry;
+            TestLogBus.log("蓝色选区入口已显示：可拖动；切到目标页面后点击入口绘制选区");
+            Toast.makeText(this, "蓝色选区入口已显示", Toast.LENGTH_SHORT).show();
+        } catch (RuntimeException error) {
+            TestLogBus.log("蓝色选区入口显示失败：" + error.getClass().getSimpleName());
+            Toast.makeText(this, "入口显示失败：" + error.getClass().getSimpleName(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void showRectPicker() {
+        if (!Settings.canDrawOverlays(this)) {
+            Toast.makeText(this, "绘制选区需要悬浮窗权限", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        final WindowManager windowManager =
+                (WindowManager) getApplicationContext().getSystemService(WINDOW_SERVICE);
+        if (windowManager == null) {
+            return;
+        }
+
+        removePickEntry();
+        removeRectPicker();
+
+        RectPickerOverlayView picker = new RectPickerOverlayView(this, new RectPickerOverlayView.Listener() {
+            @Override
+            public void onConfirm(Rect rect) {
+                removeRectPicker();
+                int x = rect.centerX();
+                int y = rect.centerY();
+                pointField.setText(x + "," + y);
+                TestLogBus.log("已选择点击区域：(" + rect.left + "," + rect.top + ")-("
+                        + rect.right + "," + rect.bottom + ")，回填中心点=(" + x + "," + y + ")");
+                Toast.makeText(MainActivity.this, "已回填中心点：(" + x + "," + y + ")", Toast.LENGTH_SHORT).show();
+                showPickEntry();
+            }
+
+            @Override
+            public void onCancel() {
+                removeRectPicker();
+                TestLogBus.log("已取消选择点击区域");
+                showPickEntry();
+            }
+        });
+
+        int type = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                : WindowManager.LayoutParams.TYPE_PHONE;
+        WindowManager.LayoutParams params = new WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                type,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT);
+        params.gravity = Gravity.TOP | Gravity.START;
+        params.x = 0;
+        params.y = 0;
+
+        try {
+            windowManager.addView(picker, params);
+            pickWindowManager = windowManager;
+            rectPickerView = picker;
+            TestLogBus.log("矩形选区已显示：首次点击生成矩形，确认后回填中心点");
+        } catch (RuntimeException error) {
+            TestLogBus.log("矩形选区显示失败：" + error.getClass().getSimpleName());
+            Toast.makeText(this, "选区显示失败：" + error.getClass().getSimpleName(), Toast.LENGTH_LONG).show();
+            showPickEntry();
+        }
+    }
+
+    private void hidePickControls() {
+        removePickEntry();
+        removeRectPicker();
+        TestLogBus.log("选区入口和选区已关闭");
+    }
+
+    private void removePickEntry() {
+        if (pickEntryView != null && pickWindowManager != null) {
+            try {
+                pickWindowManager.removeView(pickEntryView);
+            } catch (RuntimeException ignored) {
+                // 视图可能已被系统移除。
+            }
+        }
+        pickEntryView = null;
+    }
+
+    private void removeRectPicker() {
+        if (rectPickerView != null && pickWindowManager != null) {
+            try {
+                pickWindowManager.removeView(rectPickerView);
+            } catch (RuntimeException ignored) {
+                // 视图可能已被系统移除。
+            }
+        }
+        rectPickerView = null;
+    }
+
     private void startTest() {
+        TestLogBus.log("收到开始测试点击");
+
         if (!isAccessibilityEnabled()) {
-            Toast.makeText(this, "请先开启无障碍服务", Toast.LENGTH_SHORT).show();
+            failStart("无障碍服务未在设置中开启，请先点击“开启无障碍”");
+            return;
+        }
+        if (!TapAccessibilityService.isConnected()) {
+            failStart("无障碍服务未真正连接，请在系统设置中关闭再开启 Self Tap Tester");
             return;
         }
 
@@ -306,33 +563,31 @@ public class MainActivity extends Activity implements TestLogBus.Listener {
             duration = parseLong(durationField.getText().toString(), "持续时长");
             delay = parseLong(delayField.getText().toString(), "开始延迟");
         } catch (IllegalArgumentException error) {
-            Toast.makeText(this, error.getMessage(), Toast.LENGTH_SHORT).show();
+            failStart(error.getMessage());
             return;
         }
 
         if (interval < MIN_INTERVAL_MS || interval > MAX_INTERVAL_MS) {
-            Toast.makeText(this, "点击间隔范围：" + MIN_INTERVAL_MS + "-" + MAX_INTERVAL_MS + " ms",
-                    Toast.LENGTH_SHORT).show();
+            failStart("点击间隔范围：" + MIN_INTERVAL_MS + "-" + MAX_INTERVAL_MS + " ms");
             return;
         }
         if (duration < 0 || duration > MAX_DURATION_MS) {
-            Toast.makeText(this, "持续时长范围：0-" + MAX_DURATION_MS + " ms", Toast.LENGTH_SHORT).show();
+            failStart("持续时长范围：0-" + MAX_DURATION_MS + " ms");
             return;
         }
         if (delay < 0 || delay > MAX_DELAY_MS) {
-            Toast.makeText(this, "开始延迟范围：0-" + MAX_DELAY_MS + " ms", Toast.LENGTH_SHORT).show();
+            failStart("开始延迟范围：0-" + MAX_DELAY_MS + " ms");
             return;
         }
 
         long clickCount = duration / interval + 1;
         if (clickCount > MAX_CLICK_COUNT) {
-            Toast.makeText(this, "预计点击 " + clickCount + " 次，超过上限 " + MAX_CLICK_COUNT,
-                    Toast.LENGTH_SHORT).show();
+            failStart("预计点击 " + clickCount + " 次，超过上限 " + MAX_CLICK_COUNT);
             return;
         }
 
         Intent intent = new Intent(TapAccessibilityService.ACTION_START);
-        intent.setComponent(new ComponentName(this, TapAccessibilityService.class));
+        intent.setPackage(getPackageName());
         intent.putExtra(TapAccessibilityService.EXTRA_POINT_X, point[0]);
         intent.putExtra(TapAccessibilityService.EXTRA_POINT_Y, point[1]);
         intent.putExtra(TapAccessibilityService.EXTRA_INTERVAL_MS, interval);
@@ -341,7 +596,7 @@ public class MainActivity extends Activity implements TestLogBus.Listener {
         sendBroadcast(intent);
 
         int[] screen = getScreenSize();
-        TestLogBus.log("已下发开始命令：屏幕=" + screen[0] + "×" + screen[1]
+        TestLogBus.log("已下发开始命令（广播已发送）：屏幕=" + screen[0] + "×" + screen[1]
                 + "，点位=(" + point[0] + "," + point[1] + ")"
                 + "，间隔=" + interval + "ms"
                 + "，持续=" + duration + "ms"
@@ -350,9 +605,14 @@ public class MainActivity extends Activity implements TestLogBus.Listener {
         Toast.makeText(this, "任务已下发，请切到要测试的页面并保持前台", Toast.LENGTH_SHORT).show();
     }
 
+    private void failStart(String message) {
+        TestLogBus.log("开始测试失败：" + message);
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+    }
+
     private void sendCommand(String action) {
         Intent intent = new Intent(action);
-        intent.setComponent(new ComponentName(this, TapAccessibilityService.class));
+        intent.setPackage(getPackageName());
         sendBroadcast(intent);
     }
 
