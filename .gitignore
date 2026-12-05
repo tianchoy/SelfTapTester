@@ -1,0 +1,15 @@
+# Generated Android build outputs
+build/
+*.apk
+*.apk.idsig
+
+# Local signing material
+*.p12
+*.jks
+test-key.p12
+
+# OS / editor files
+.DS_Store
+*.iml
+.idea/
+.vscode/

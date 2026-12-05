@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="selftap_accessibility_description">用于自有应用授权测试：按当前屏幕坐标模拟点击，并显示日志。</string>
+</resources>
